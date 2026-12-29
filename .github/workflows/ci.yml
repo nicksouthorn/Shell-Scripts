@@ -1,0 +1,105 @@
+name: CI
+
+# Controls when the workflow will run
+on:
+  # Triggers the workflow on push or pull request events but only for the "main" branch
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+  # Allows you to run this workflow manually from the Actions tab
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
+      - uses: actions/checkout@v7
+
+      # Each tool's /releases/latest URL redirects to its newest version tag
+      - name: Install latest ShellCheck, shfmt and actionlint
+        run: |
+          latest() {
+            local url
+            url=$(curl -sSfL -o /dev/null -w '%{url_effective}' "https://github.com/$1/releases/latest")
+            echo "${url##*/}"
+          }
+          cd "$RUNNER_TEMP"
+
+          tag=$(latest koalaman/shellcheck)
+          curl -sSfL -o shellcheck.tar.xz "https://github.com/koalaman/shellcheck/releases/download/${tag}/shellcheck-${tag}.linux.x86_64.tar.xz"
+          tar xJf shellcheck.tar.xz --strip-components=1 "shellcheck-${tag}/shellcheck"
+
+          tag=$(latest mvdan/sh)
+          curl -sSfL -o shfmt "https://github.com/mvdan/sh/releases/download/${tag}/shfmt_${tag}_linux_amd64"
+          chmod +x shfmt
+
+          tag=$(latest rhysd/actionlint)
+          curl -sSfL -o actionlint.tar.gz "https://github.com/rhysd/actionlint/releases/download/${tag}/actionlint_${tag#v}_linux_amd64.tar.gz"
+          tar xzf actionlint.tar.gz actionlint
+
+          echo "$RUNNER_TEMP" >>"$GITHUB_PATH"
+
+      - name: Show tool versions
+        run: |
+          shellcheck --version
+          shfmt --version
+          actionlint --version
+
+      - name: Run ShellCheck
+        run: git ls-files -z '*.sh' '*.bats' | xargs -0 shellcheck
+
+      - name: Run shfmt
+        if: ${{ !cancelled() }}
+        run: git ls-files -z '*.sh' '*.bats' | xargs -0 shfmt -d -i 4 -ci
+
+      - name: Run actionlint
+        if: ${{ !cancelled() }}
+        run: actionlint -color
+
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install latest Bats-core
+        run: |
+          url=$(curl -sSfL -o /dev/null -w '%{url_effective}' https://github.com/bats-core/bats-core/releases/latest)
+          mkdir "$RUNNER_TEMP/bats"
+          curl -sSfL "https://github.com/bats-core/bats-core/archive/refs/tags/${url##*/}.tar.gz" |
+            tar xz -C "$RUNNER_TEMP/bats" --strip-components=1
+          echo "$RUNNER_TEMP/bats/bin" >>"$GITHUB_PATH"
+
+      - name: Run Bats tests
+        run: |
+          bats --version
+          bats pathmgr.bats
+
+  secrets:
+    runs-on: ubuntu-latest
+
+    steps:
+      # Full history, so that secrets in earlier commits are found too
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install latest Gitleaks
+        run: |
+          url=$(curl -sSfL -o /dev/null -w '%{url_effective}' https://github.com/gitleaks/gitleaks/releases/latest)
+          tag=${url##*/}
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/${tag}/gitleaks_${tag#v}_linux_x64.tar.gz" |
+            tar xz -C "$RUNNER_TEMP" gitleaks
+          echo "$RUNNER_TEMP" >>"$GITHUB_PATH"
+
+      - name: Run Gitleaks
+        run: |
+          gitleaks version
+          gitleaks git --redact --verbose .
