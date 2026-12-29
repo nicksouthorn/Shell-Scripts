@@ -52,14 +52,12 @@ jobs:
           shfmt --version
           actionlint --version
 
-      # generic_setup_script.sh is a legacy Bourne shell installer for old Unix
-      # systems, so it is left as written and not linted
       - name: Run ShellCheck
-        run: git ls-files -z '*.sh' '*.bats' ':!script_misc/generic_setup_script.sh' | xargs -0 shellcheck
+        run: git ls-files -z '*.sh' '*.bats' | xargs -0 shellcheck
 
       - name: Run shfmt
         if: ${{ !cancelled() }}
-        run: git ls-files -z '*.sh' '*.bats' ':!script_misc/generic_setup_script.sh' | xargs -0 shfmt -d -i 4 -ci
+        run: git ls-files -z '*.sh' '*.bats' | xargs -0 shfmt -d -i 4 -ci
 
       - name: Run actionlint
         if: ${{ !cancelled() }}
