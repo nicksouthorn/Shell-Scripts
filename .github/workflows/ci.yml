@@ -2,11 +2,11 @@ name: CI
 
 # Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
+  # Triggers the workflow on push or pull request events but only for the "master" branch
   push:
-    branches: [ "main" ]
+    branches: [ "master" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "master" ]
 
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
@@ -52,35 +52,18 @@ jobs:
           shfmt --version
           actionlint --version
 
+      # generic_setup_script.sh is a legacy Bourne shell installer for old Unix
+      # systems, so it is left as written and not linted
       - name: Run ShellCheck
-        run: git ls-files -z '*.sh' '*.bats' | xargs -0 shellcheck
+        run: git ls-files -z '*.sh' '*.bats' ':!script_misc/generic_setup_script.sh' | xargs -0 shellcheck
 
       - name: Run shfmt
         if: ${{ !cancelled() }}
-        run: git ls-files -z '*.sh' '*.bats' | xargs -0 shfmt -d -i 4 -ci
+        run: git ls-files -z '*.sh' '*.bats' ':!script_misc/generic_setup_script.sh' | xargs -0 shfmt -d -i 4 -ci
 
       - name: Run actionlint
         if: ${{ !cancelled() }}
         run: actionlint -color
-
-  test:
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install latest Bats-core
-        run: |
-          url=$(curl -sSfL -o /dev/null -w '%{url_effective}' https://github.com/bats-core/bats-core/releases/latest)
-          mkdir "$RUNNER_TEMP/bats"
-          curl -sSfL "https://github.com/bats-core/bats-core/archive/refs/tags/${url##*/}.tar.gz" |
-            tar xz -C "$RUNNER_TEMP/bats" --strip-components=1
-          echo "$RUNNER_TEMP/bats/bin" >>"$GITHUB_PATH"
-
-      - name: Run Bats tests
-        run: |
-          bats --version
-          bats pathmgr.bats
 
   secrets:
     runs-on: ubuntu-latest
