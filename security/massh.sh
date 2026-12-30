@@ -709,7 +709,7 @@ massh_inventory() {
             first=''
             IFS= read -r first <"$path" || [ -n "$first" ] || continue
             case $first in '-----BEGIN '*PRIVATE\ KEY----- | ssh-ed25519\ * | ssh-rsa\ * | ecdsa-sha2-*) ;;
-            *) continue ;;
+                *) continue ;;
             esac
             found=1
             massh_inspect "$path" || result=$?
@@ -1599,7 +1599,7 @@ massh_restore() {
             massh_error 'restore needs one regular backup FILE'
             return 2
         }
-    local source=$1 header size encrypted=0 tag rel encoded extra count=0 path id row ended=0 record
+    local source=$1 header size encrypted=0 tag rel encoded extra count=0 path id row ended=0 record catalog=catalog.tsv
     local -A seen=()
     size=$(command stat -c %s -- "$source") || return
     [ "$size" -le 67108864 ] || {
@@ -1690,7 +1690,7 @@ massh_restore() {
         massh_error 'truncated bundle: no terminator'
         return 2
     }
-    [ -n "${seen[catalog.tsv]-}" ] || {
+    [ -n "${seen[$catalog]-}" ] || {
         massh_error 'bundle has no catalogue'
         return 2
     }

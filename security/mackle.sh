@@ -724,7 +724,7 @@ mackle_main() {
         for path in "${MACKLE_TARGETS[@]}"; do printf '  Target: %q\n' "$path"; done
         printf 'Review carefully: capabilities can grant powerful privileges; ACL masks affect effective access.\n'
         printf 'There is no automatic backup/rollback. Multi-file changes can partially succeed.\n'
-        if ((!MACKLE_YES && !MACKLE_DRY_RUN)); then
+        if ((! MACKLE_YES && ! MACKLE_DRY_RUN)); then
             [ -t 0 ] || {
                 mackle_error 'changes need terminal confirmation or explicit --yes'
                 return 2
