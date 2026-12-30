@@ -63,6 +63,21 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash security/tests/fireman-test.sh
 
+      - name: Run Mackle regression and native ACL tests
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y acl attr libcap2-bin
+          bash security/tests/mackle-test.sh
+
+      - name: Check Massh backend and isolated SSH lifecycle
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y openssh-client gnupg
+          source security/massh.sh
+          massh_remote_program | shellcheck --shell=bash -
+          bash security/tests/massh-test.sh
+
       - name: Run actionlint
         if: ${{ !cancelled() }}
         run: actionlint -color
