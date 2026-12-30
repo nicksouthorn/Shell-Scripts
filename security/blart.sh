@@ -7,26 +7,30 @@
 #
 # Author       : Nick Southorn
 # Created      : 2026-12-29
-# Version      : 1.1.0
+# Version      : 1.2.0
 # Last Updated : 2026-12-29
 #
 # =============================================================================
 # ENVIRONMENT & DEPENDENCIES
 # =============================================================================
 # Language     : Bash
-# Runtime      : Bash 4.3+
-# Platform     : Linux (Debian, Ubuntu, RHEL, Fedora and similar)
-# Dependencies : GNU coreutils and find, awk, grep; where present: sshd,
-#                systemctl, sysctl, ufw or firewall-cmd, iptables or nft,
-#                fail2ban, usermod, rpm or dpkg-query
+# Runtime      : Bash 4.2+ (not sh)
+# Platform     : Linux distributions of these families, detected from os-release:
+#                  RHEL   : RHEL, CentOS, Rocky, AlmaLinux, Oracle, Fedora
+#                  SUSE   : SLES, openSUSE Leap and Tumbleweed
+#                  Debian : Debian, Ubuntu and their derivatives
+#                  Arch   : Arch and its derivatives
+# Dependencies : GNU coreutils and find, awk, grep, sed; where present: sshd,
+#                systemctl or pgrep, sysctl, ufw or firewalld, iptables or nft,
+#                fail2ban, usermod, rpm, dpkg-query or pacman, logger
 # Permissions  : root for harden and for a complete audit
 #
 # =============================================================================
 # DESCRIPTION
 # =============================================================================
-# The audit changes nothing. It checks the SSH server, firewall, accounts,
-# /etc/shadow, fail2ban, unnecessary services, kernel network settings,
-# world-writable files, SUID files and orphaned files.
+# The audit changes nothing apart from writing its log. It checks the SSH
+# server, firewall, accounts, /etc/shadow, fail2ban, unnecessary services,
+# kernel network settings, world-writable files, SUID files and orphaned files.
 #
 # The harden command runs the audit and then offers to fix what it found, one
 # change at a time. Edited files are first copied to /var/backups/blart.
@@ -44,6 +48,21 @@
 # unless --force is given. A new sshd configuration is tested before it is
 # installed. Keep your current session open and test a new login afterwards.
 #
+# Where the SSH configuration is in /usr/etc (some SUSE releases), changes go
+# into /etc/ssh/sshd_config.d/00-blart.conf.
+#
+# Unsupported systems are refused. --allow-unsupported runs the read-only audit
+# on another Linux distribution; harden is never run there.
+#
+# Logging: each run records who ran it, the arguments, the system, every
+# finding, each approval and change with its outcome, and the exit status. The
+# log is /var/log/blart/blart.log for root, otherwise
+# ~/.local/state/blart/blart.log. It is readable by its owner only and is moved
+# to blart.log.1 above 5 MB. Start, changes, errors and end also go to the
+# system log. Harden will not make changes if the log cannot be written, unless
+# --no-log is given. A local log can be altered by root; forward the system log
+# to another server if you need tamper resistance.
+#
 # =============================================================================
 # USAGE
 # =============================================================================
@@ -60,6 +79,10 @@
 #   -n, --dry-run         harden: show the changes without making them
 #   -y, --yes             harden: apply every change without asking
 #   --force               harden: ignore the lock-out and container safeguards
+#   --log FILE            Write the activity log to FILE
+#   --no-log              Do not write a log file
+#   --no-syslog           Do not send events to the system log
+#   --allow-unsupported   audit: run on an unsupported distribution
 #   -h, --help            Show help
 #
 # Environment:
@@ -74,8 +97,12 @@
 #   sudo ./blart.sh harden
 #
 # Input        : System configuration and state
-# Output       : Console report and optional report file
-# Exit Status  : 0 no failures, 1 failures found, 2 invalid usage or error
+# Output       : Console report, activity log and optional report file
+# Exit Status  : 0 no failures (harden: all changes succeeded)
+#                1 failures found (harden: a change failed)
+#                2 invalid usage or error
+#                3 unsupported system or shell
+#                130 interrupted
 #
 # =============================================================================
 # CHANGE HISTORY
@@ -84,16 +111,42 @@
 # -------  ----------  --------------  ---------------------------------------
 # 1.0.0    2026-12-29  Nick Southorn   Initial release
 # 1.1.0    2026-12-29  Nick Southorn   Add the RHEL 10 STIG audit profile
+# 1.2.0    2026-12-29  Nick Southorn   Support RHEL, SUSE, Debian and Arch
+#                                      families, refuse unsupported systems and
+#                                      add activity logging
 #
 # =============================================================================
+
+# These checks come first and use only syntax that any shell understands.
+if [ -z "${BASH_VERSION-}" ]; then
+    echo 'blart: unsupported shell: run this script with bash, not sh' >&2
+    exit 3
+fi
+case :${SHELLOPTS-}: in
+    *:posix:*)
+        echo 'blart: unsupported shell mode: run this script with bash, not sh' >&2
+        exit 3
+        ;;
+esac
+if [ "${BASH_VERSINFO:-0}" -lt 4 ] ||
+    { [ "${BASH_VERSINFO:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 2 ]; }; then
+    echo "blart: unsupported bash $BASH_VERSION: version 4.2 or later is required" >&2
+    exit 3
+fi
 
 set -uo pipefail
 export LC_ALL=C
 # Administration tools are often missing from a normal user's PATH.
 PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin
 
+VERSION=1.2.0
+LOG_MAX_BYTES=5242880
+
 ROOT=${BLART_ROOT-}
 SSHD_CONFIG=$ROOT/etc/ssh/sshd_config
+# Some SUSE releases ship the configuration here and leave /etc for overrides.
+SSHD_VENDOR=$ROOT/usr/etc/ssh/sshd_config
+SSHD_DROPIN=$ROOT/etc/ssh/sshd_config.d/00-blart.conf
 SYSCTL_FILE=$ROOT/etc/sysctl.d/99-blart.conf
 
 # key | wanted value | name shown in the report | OpenSSH default
@@ -112,8 +165,9 @@ SSH_SETTINGS=(
 
 SERVICES=(
     avahi-daemon cups cups-browsed rpcbind bluetooth ModemManager
-    nfs-server smbd nmbd vsftpd proftpd telnet tftpd-hpa rsync snmpd slapd
-    named dovecot squid isc-dhcp-server xrdp
+    nfs-server smbd smb nmbd nmb vsftpd proftpd pure-ftpd telnet inetd xinetd
+    openbsd-inetd tftp tftpd tftpd-hpa rsync rsyncd snmpd slapd named bind9
+    dovecot squid isc-dhcp-server dhcpd dhcpd4 xrdp
 )
 
 REDIRECT_KEYS=(
@@ -192,6 +246,19 @@ scan=1
 dry_run=0
 assume_yes=0
 force=0
+allow_unsupported=0
+
+os_id=''
+os_name=''
+family=''
+
+log_wanted=1
+log_path=''
+log_file=''
+use_syslog=1
+run_id=''
+completed=0
+change_errors=0
 
 passes=0
 failures=0
@@ -224,16 +291,167 @@ usage() {
         '  -n, --dry-run         harden: show changes without making them' \
         '  -y, --yes             harden: apply every change without asking' \
         '  --force               harden: ignore lock-out and container safeguards' \
+        '  --log FILE            Write the activity log to FILE' \
+        '  --no-log              Do not write a log file' \
+        '  --no-syslog           Do not send events to the system log' \
+        '  --allow-unsupported   audit: run on an unsupported distribution' \
         '  -h, --help            Show this help'
 }
 
+# --- Logging and error handling ----------------------------------------------
+
+# log LEVEL MESSAGE. Changes, errors and the start and end of a run also go to
+# the system log.
+log() {
+    local level=$1 message=${2//[[:cntrl:]]/?}
+    [ -z "$log_file" ] ||
+        printf '%s run=%s %-6s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$run_id" "$level" \
+            "$message" >>"$log_file"
+    case $level in
+        START | CHANGE | ERROR | END)
+            if [ -n "$run_id" ] && [ "$use_syslog" -eq 1 ] && have logger; then
+                logger -t blart -p auth.notice -- "run=$run_id $level $message" 2>/dev/null
+            fi
+            ;;
+    esac
+}
+
+# die MESSAGE [STATUS]
 die() {
     printf 'blart: %s\n' "$1" >&2
-    exit 2
+    log ERROR "$1"
+    # Refusals that happen before the log is open are still recorded.
+    if [ "${2:-2}" -eq 3 ] && [ -z "$run_id" ] && [ "$use_syslog" -eq 1 ] &&
+        command -v logger >/dev/null 2>&1; then
+        logger -t blart -p auth.notice -- "ERROR uid=$EUID $1" 2>/dev/null
+    fi
+    exit "${2:-2}"
+}
+
+init_log() {
+    local directory size
+
+    run_id=$(date +%Y%m%dT%H%M%S)-$$
+    [ "$log_wanted" -eq 1 ] || return 0
+    if [ -z "$log_path" ]; then
+        if is_root; then
+            log_path=$ROOT/var/log/blart/blart.log
+        elif [ -n "${XDG_STATE_HOME-}${HOME-}" ]; then
+            log_path=${XDG_STATE_HOME:-${HOME-}/.local/state}/blart/blart.log
+        else
+            return 1
+        fi
+    fi
+    directory=.
+    [[ $log_path != */* ]] || directory=${log_path%/*}
+
+    [ ! -L "$log_path" ] || return 1
+    (umask 077 && mkdir -p -- "${directory:-/}" && : >>"$log_path") 2>/dev/null || return 1
+    [ -f "$log_path" ] || return 1
+    size=$(stat -c %s -- "$log_path" 2>/dev/null) || size=0
+    if [ "$size" -gt "$LOG_MAX_BYTES" ]; then
+        mv -f -- "$log_path" "$log_path.1" || return 1
+        (umask 077 && : >"$log_path") || return 1
+    fi
+    chmod 600 -- "$log_path" || return 1
+    log_file=$log_path
 }
 
 cleanup() {
     [ "${#temp_files[@]}" -eq 0 ] || rm -f -- "${temp_files[@]}"
+}
+
+on_exit() {
+    local status=$?
+    cleanup
+    # Anything that stops the script early must not look like an audit result.
+    if [ "$completed" -eq 0 ] && [[ $status != [23] && $status != 130 ]]; then
+        printf 'blart: stopped unexpectedly (status %s)\n' "$status" >&2
+        log ERROR "stopped unexpectedly (status $status)"
+        status=2
+    fi
+    log END "status=$status passed=$passes failed=$failures warnings=$warnings skipped=$skipped change_errors=$change_errors"
+    exit "$status"
+}
+
+# Run a command that changes the system and record the outcome.
+run_change() {
+    local status=0
+    log CHANGE "running: $*"
+    "$@" || status=$?
+    if [ "$status" -eq 0 ]; then
+        log CHANGE "succeeded: $*"
+    else
+        change_errors=$((change_errors + 1))
+        log ERROR "failed with status $status: $*"
+    fi
+    return "$status"
+}
+
+# --- Platform ----------------------------------------------------------------
+
+os_release_value() {
+    awk -v key="$1" 'index($0, key "=") == 1 {
+        value = substr($0, length(key) + 2)
+        gsub(/^["\047]|["\047]$/, "", value)
+        print value
+        exit
+    }' "$2"
+}
+
+# Set the distribution family from os-release. Fails if it is not supported.
+detect_platform() {
+    local file word like
+
+    file=$ROOT/etc/os-release
+    [ -r "$file" ] || file=$ROOT/usr/lib/os-release
+    [ -r "$file" ] || return 1
+    os_id=$(os_release_value ID "$file")
+    like=$(os_release_value ID_LIKE "$file")
+    os_name=$(os_release_value PRETTY_NAME "$file")
+    os_name=${os_name:-$os_id}
+
+    for word in $os_id $like; do
+        case $word in
+            rhel | centos | fedora | rocky | almalinux | ol) family=rhel ;;
+            suse | sles | sled | sle-micro | sl-micro | sle_hpc | opensuse*) family=suse ;;
+            debian | ubuntu) family=debian ;;
+            arch | archarm) family=arch ;;
+            *) continue ;;
+        esac
+        return 0
+    done
+    return 1
+}
+
+# Stop before doing anything on a system that lacks the tools blart relies on.
+check_requirements() {
+    local tool missing=''
+
+    [ "$(uname -s 2>/dev/null)" = Linux ] || die 'unsupported system: only Linux is supported' 3
+    for tool in awk cat chmod cp date find grep id mkdir mktemp mv rm sed sort stat tr; do
+        have "$tool" || missing+=" $tool"
+    done
+    [ -z "$missing" ] || die "unsupported system: missing commands:$missing" 3
+    # Without this, process substitution fails part way through the checks.
+    [ -d /dev/fd/ ] || die 'unsupported system: /dev/fd is missing (is /proc mounted?)' 3
+    { find / -maxdepth 0 -printf '' && stat -c %a /; } >/dev/null 2>&1 ||
+        die 'unsupported system: GNU find and stat are required' 3
+    [ -r "$ROOT/etc/passwd" ] || die 'unsupported system: cannot read /etc/passwd' 3
+}
+
+install_hint() {
+    case $family in
+        debian) printf 'apt install %s' "$1" ;;
+        rhel) printf 'dnf install %s' "$1" ;;
+        suse) printf 'zypper install %s' "$1" ;;
+        arch) printf 'pacman -S %s' "$1" ;;
+        *) printf 'the %s package' "$1" ;;
+    esac
+}
+
+systemd_running() {
+    have systemctl && { [ -n "$ROOT" ] || [ -d /run/systemd/system ]; }
 }
 
 have() {
@@ -248,6 +466,7 @@ is_root() {
 say() {
     printf '%s\n' "$1"
     [ -z "$report" ] || printf '%s\n' "$1" >>"$report"
+    [ -z "$1" ] || log INFO "$1"
 }
 
 heading() {
@@ -270,6 +489,7 @@ result() {
     fi
     printf '  [%s%-4s%s] %s\n' "$colour" "$status" "$reset" "$text"
     [ -z "$report" ] || printf '  [%-4s] %s\n' "$status" "$text" >>"$report"
+    log "$status" "$text"
 }
 
 # --- SSH ---------------------------------------------------------------------
@@ -310,7 +530,8 @@ read_ssh_config() {
 ssh_effective() {
     local output
     if [ -z "$ROOT" ] && have sshd && output=$(sshd -T -f "$1" 2>/dev/null) && [ -n "$output" ]; then
-        printf '%s\n' "$output"
+        # Newer OpenSSH prints the keys in mixed case.
+        awk '{ key = tolower($1); sub(/^[^ ]+/, ""); print key $0 }' <<<"$output"
     else
         read_ssh_config "$1"
     fi
@@ -335,6 +556,7 @@ audit_ssh() {
     local settings entry key wanted label default value port
 
     heading 'SSH server'
+    [ -e "$SSHD_CONFIG" ] || [ ! -e "$SSHD_VENDOR" ] || SSHD_CONFIG=$SSHD_VENDOR
     if [ ! -e "$SSHD_CONFIG" ]; then
         result SKIP 'no SSH server configuration found'
         return
@@ -481,17 +703,30 @@ audit_accounts() {
 
 # service_active UNIT [PROCESS]
 service_active() {
-    if have systemctl &&
+    if systemd_running &&
         { systemctl is-active --quiet "$1" || systemctl is-active --quiet "$1.socket"; } 2>/dev/null; then
         return 0
     fi
     have pgrep && pgrep -x "${2:-$1}" >/dev/null 2>&1
 }
 
+# The real name of a unit, as some names are aliases that cannot be disabled.
+unit_name() {
+    local id=''
+    ! systemd_running || id=$(systemctl show -p Id "$1.service" 2>/dev/null)
+    id=${id#Id=}
+    id=${id%.service}
+    printf '%s\n' "${id:-$1}"
+}
+
 audit_services() {
-    local service
+    local service name
 
     heading 'Services'
+    if ! systemd_running && ! have pgrep; then
+        result SKIP 'cannot check services: systemd is not running and pgrep is missing'
+        return
+    fi
     if service_active fail2ban fail2ban-server; then
         result PASS 'fail2ban is running'
     else
@@ -500,10 +735,11 @@ audit_services() {
     fi
 
     for service in "${SERVICES[@]}"; do
-        if service_active "$service"; then
-            running_services+=("$service")
-            result WARN "possibly unnecessary service running: $service"
-        fi
+        service_active "$service" || continue
+        name=$(unit_name "$service")
+        [[ " ${running_services[*]-} " != *" $name "* ]] || continue
+        running_services+=("$name")
+        result WARN "possibly unnecessary service running: $name"
     done
     [ "${#running_services[@]}" -gt 0 ] || result PASS 'no unnecessary services are running'
 }
@@ -546,10 +782,22 @@ audit_kernel() {
 
 # --- File system -------------------------------------------------------------
 
+# Kept out of the process substitution below: Bash 4.2 cannot parse a case
+# statement inside one.
+local_mounts() {
+    local mount type
+    printf '/\n'
+    while read -r _ mount type _; do
+        case $type in
+            ext[234] | xfs | btrfs | zfs | f2fs | jfs | reiserfs) printf '%b\n' "$mount" ;;
+        esac
+    done </proc/mounts
+}
+
 # Mount points of local disks, one for each device so that bind mounts are not
 # scanned twice. find stays on one file system at a time.
 scan_roots() {
-    local mount type device seen=' '
+    local mount device seen=' '
     if [ -n "$ROOT" ]; then
         printf '%s\n' "$ROOT"
         return
@@ -559,14 +807,7 @@ scan_roots() {
         [[ $seen != *" $device "* ]] || continue
         seen+="$device "
         printf '%s\n' "$mount"
-    done < <(
-        printf '/\n'
-        while read -r _ mount type _; do
-            case $type in
-                ext[234] | xfs | btrfs | zfs | f2fs | jfs | reiserfs) printf '%b\n' "$mount" ;;
-            esac
-        done </proc/mounts
-    )
+    done < <(local_mounts)
 }
 
 # Common SUID programs installed by distributions.
@@ -580,7 +821,8 @@ expected_suid() {
             ssh-keysign | dbus-daemon-launch-helper | polkit-agent-helper-1 | \
             Xorg.wrap | unix_chkpwd | pam_timestamp_check | crontab | at | \
             mount.cifs | mount.nfs | snap-confine | chrome-sandbox | \
-            newuidmap | newgidmap) return 0 ;;
+            newuidmap | newgidmap | unix2_chkpwd | userhelper | grub2-set-bootflag | \
+            ksu | sg) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -599,7 +841,7 @@ list_files() {
 }
 
 audit_files() {
-    local kind path found devices
+    local kind path found errors devices
     local -a roots writable=() open_dirs=() suid=() unusual=() orphans=() rhosts=() extra=()
 
     heading 'File system'
@@ -613,6 +855,8 @@ audit_files() {
 
     found=$(mktemp) || die 'cannot create a temporary file'
     temp_files+=("$found")
+    errors=$(mktemp) || die 'cannot create a temporary file'
+    temp_files+=("$errors")
     [ "$profile" != stig ] ||
         extra=(',' '(' '(' -name .shosts -o -name shosts.equiv ')' -printf 'H%p\0' ')')
     find "${roots[@]}" -xdev \
@@ -620,7 +864,10 @@ audit_files() {
         \( -type d -perm -0002 ! -perm -1000 -printf 'D%p\0' \) , \
         \( -type f -perm -4000 -printf 'S%p\0' \) , \
         \( \( -nouser -o -nogroup \) -printf 'O%p\0' \) \
-        ${extra[@]+"${extra[@]}"} >"$found" 2>/dev/null
+        ${extra[@]+"${extra[@]}"} >"$found" 2>"$errors"
+    if [ -s "$errors" ] && is_root; then
+        result WARN "the scan could not read every path; the first error was: $(awk 'NR == 1' "$errors")"
+    fi
 
     while IFS= read -r -d '' path; do
         kind=${path:0:1}
@@ -701,7 +948,9 @@ stig_signatures() {
         fi
     fi
 
-    for file in "$ROOT/etc/dnf/dnf.conf" "$ROOT/etc/yum.conf" "$ROOT"/etc/yum.repos.d/*.repo; do
+    # Later files win: distribution defaults come first.
+    for file in "$ROOT"/usr/share/dnf5/libdnf.conf.d/*.conf "$ROOT"/etc/dnf/libdnf5.conf.d/*.conf \
+        "$ROOT/etc/dnf/dnf.conf" "$ROOT/etc/yum.conf" "$ROOT"/etc/yum.repos.d/*.repo; do
         [ ! -r "$file" ] || configs+=("$file")
     done
     if [ "${#configs[@]}" -gt 0 ]; then
@@ -744,26 +993,56 @@ stig_signatures() {
         fi
     fi
 
-    [ "$found" -eq 1 ] || result SKIP 'no APT or DNF configuration found'
+    if [ -d "$ROOT/etc/zypp" ]; then
+        found=1
+        mapfile -t bad < <(
+            grep -lisE '^[[:space:]]*(pkg_)?gpgcheck[[:space:]]*=[[:space:]]*(0|off|false|no)[[:space:]]*$' \
+                "$ROOT/usr/etc/zypp/zypp.conf" "$ROOT/etc/zypp/zypp.conf" \
+                "$ROOT"/etc/zypp/repos.d/*.repo
+        )
+        if [ "${#bad[@]}" -gt 0 ]; then
+            result FAIL 'zypper signature checking is disabled in:'
+            list_files "${bad[@]}"
+        else
+            result PASS 'zypper signature checking is not disabled'
+        fi
+    fi
+
+    file=$ROOT/etc/pacman.conf
+    if [ -r "$file" ]; then
+        found=1
+        if ! grep -qE '^[[:space:]]*SigLevel[[:space:]]*=(.*[[:space:]])?(Package)?Required([[:space:]]|$)' "$file"; then
+            result FAIL 'pacman SigLevel does not require package signatures'
+        elif grep -qE '^[[:space:]]*SigLevel[[:space:]]*=.*(Never|TrustAll)' "$file"; then
+            result FAIL 'pacman SigLevel allows unsigned or untrusted packages'
+        else
+            result PASS 'pacman requires package signatures'
+        fi
+    fi
+
+    [ "$found" -eq 1 ] || result SKIP 'no package manager configuration found'
 }
 
 package_installed() {
     { have rpm && rpm -q "$1" >/dev/null 2>&1; } ||
         { have dpkg-query &&
-            [ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" = installed ]; }
+            [ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" = installed ]; } ||
+        { have pacman && pacman -Qq "$1" >/dev/null 2>&1; }
 }
 
 stig_packages() {
     local package
     local -a found=()
 
-    if ! have rpm && ! have dpkg-query; then
+    if ! have rpm && ! have dpkg-query && ! have pacman; then
         result SKIP 'no supported package manager for the insecure package check'
         return
     fi
     for package in "${BANNED_PACKAGES[@]}"; do
         ! package_installed "$package" || found+=("$package")
     done
+    # Arch ships the Telnet server inside the inetutils package.
+    [ "$family" != arch ] || [ ! -x "$ROOT/usr/bin/telnetd" ] || found+=(telnetd)
     if [ "${#found[@]}" -gt 0 ]; then
         result FAIL "insecure packages installed: ${found[*]}"
     else
@@ -937,7 +1216,10 @@ stig_files() {
         [ -d "$ROOT/$name" ] && [ ! -L "$ROOT/$name" ] && roots+=("$ROOT/$name")
     done
     [ "${#roots[@]}" -gt 0 ] || return 0
-    mapfile -d '' -t bad < <(find "${roots[@]}" \( -type f -o -type d \) \
+    bad=()
+    while IFS= read -r -d '' file; do
+        bad+=("$file")
+    done < <(find "${roots[@]}" \( -type f -o -type d \) \
         \( -perm /022 -o ! -uid 0 -o -gid +999 \) -print0 2>/dev/null)
     if [ "${#bad[@]}" -gt 0 ]; then
         result FAIL "system commands or libraries that others could change: ${#bad[@]}"
@@ -948,6 +1230,10 @@ stig_files() {
 }
 
 audit_stig() {
+    if [ "$family" != rhel ]; then
+        say ''
+        say 'Note: the STIG is written for RHEL 10; other systems may differ by design.'
+    fi
     heading 'STIG: software'
     stig_signatures
     stig_packages
@@ -965,7 +1251,7 @@ audit_stig() {
 
 # --- Hardening ---------------------------------------------------------------
 
-# Succeeds only when a change should be made now.
+# Succeeds only when a change should be made now. The decision is logged.
 confirm() {
     local answer
     if [ "$dry_run" -eq 1 ]; then
@@ -974,10 +1260,15 @@ confirm() {
     fi
     if [ "$assume_yes" -eq 1 ]; then
         say "  applying: $1"
+        log CHANGE "approved by --yes: $1"
         return 0
     fi
-    read -r -p "  $1? [y/N] " answer || return 1
-    [[ $answer == [yY] || $answer == [yY][eE][sS] ]]
+    if read -r -p "  $1? [y/N] " answer && [[ $answer == [yY] || $answer == [yY][eE][sS] ]]; then
+        log CHANGE "approved at the prompt: $1"
+        return 0
+    fi
+    log CHANGE "declined: $1"
+    return 1
 }
 
 # Copy a file into this run's backup directory before changing it.
@@ -989,7 +1280,9 @@ backup() {
             return 1
     fi
     # Keep the first copy: it is the state from before this run.
-    [ -e "$backup_dir/${1##*/}" ] || cp -p -- "$1" "$backup_dir/"
+    [ -e "$backup_dir/${1##*/}" ] && return 0
+    cp -p -- "$1" "$backup_dir/" || return 1
+    log CHANGE "backed up $1 to $backup_dir"
 }
 
 # A non-root administrator with a key can still get in after hardening.
@@ -1016,7 +1309,7 @@ safe_admin() {
 }
 
 harden_ssh() {
-    local change key safe=1 new list='' settings
+    local change key safe=1 new list='' settings target existing check created
     local -a changes=()
 
     [ "${#ssh_changes[@]}" -gt 0 ] || return 0
@@ -1035,10 +1328,23 @@ harden_ssh() {
     say "  SSH changes: $list"
     [[ $list != *AllowTcpForwarding* ]] ||
         say '  Note: disabling forwarding stops SSH tunnels and tools such as VS Code Remote.'
-    confirm "update $SSHD_CONFIG" || return 0
+
+    # Do not replace a vendor configuration; add a drop-in that it includes.
+    target=$SSHD_CONFIG
+    if [ "$SSHD_CONFIG" = "$SSHD_VENDOR" ]; then
+        target=$SSHD_DROPIN
+        if ! grep -qE '^[[:space:]]*Include[[:space:]]+"?/etc/ssh/sshd_config\.d/' "$SSHD_VENDOR"; then
+            result FAIL "$SSHD_VENDOR does not include /etc/ssh/sshd_config.d; change SSH by hand"
+            change_errors=$((change_errors + 1))
+            return 0
+        fi
+    fi
+    confirm "update $target" || return 0
 
     new=$(mktemp) || die 'cannot create a temporary file'
     temp_files+=("$new")
+    existing=$target
+    [ -e "$existing" ] || existing=/dev/null
     # sshd uses the first value it reads, so our block goes at the top. Settings
     # from an earlier run are kept unless replaced now.
     {
@@ -1048,18 +1354,38 @@ harden_ssh() {
             BEGIN { n = split(replaced, names, " "); for (i = 1; i <= n; i++) skip[names[i]] = 1 }
             /^# BEGIN blart$/ { inside = 1; next }
             /^# END blart$/ { inside = 0; next }
-            inside && !($1 in skip)' "$SSHD_CONFIG"
+            inside && !($1 in skip)' "$existing"
         printf '# END blart\n'
-        awk '/^# BEGIN blart$/ { inside = 1 } !inside { print } /^# END blart$/ { inside = 0 }' "$SSHD_CONFIG"
+        awk '/^# BEGIN blart$/ { inside = 1 } !inside { print } /^# END blart$/ { inside = 0 }' "$existing"
     } >"$new"
 
-    if have sshd && ! sshd -t -f "$new"; then
+    # A drop-in is tested together with the configuration that includes it.
+    check=$new
+    if [ "$target" != "$SSHD_CONFIG" ]; then
+        check=$(mktemp) || die 'cannot create a temporary file'
+        temp_files+=("$check")
+        cat "$new" "$SSHD_CONFIG" >"$check"
+    fi
+    # Debian removes this directory while SSH is waiting on its socket.
+    [ -n "$ROOT" ] || [ "$family" != debian ] || [ -d /run/sshd ] || mkdir -m 755 /run/sshd
+    if have sshd && ! sshd -t -f "$check"; then
         result FAIL 'sshd rejected the new configuration; nothing was changed'
+        change_errors=$((change_errors + 1))
         return 0
     fi
-    backup "$SSHD_CONFIG" || die 'cannot back up the SSH configuration'
+    backup "$target" || die 'cannot back up the SSH configuration'
+    created=0
+    if [ ! -e "$target" ]; then
+        created=1
+        mkdir -p "${target%/*}" || die "cannot create ${target%/*}"
+    fi
     # Writing into the existing file keeps its owner, mode and security label.
-    cat "$new" >"$SSHD_CONFIG" || die "cannot write $SSHD_CONFIG"
+    cat "$new" >"$target" || die "cannot write $target"
+    if [ "$created" -eq 1 ]; then
+        chmod 600 "$target"
+        ! have restorecon || restorecon "$target"
+    fi
+    log CHANGE "wrote $target: $list"
 
     settings=$(ssh_effective "$SSHD_CONFIG")
     for change in "${changes[@]}"; do
@@ -1069,8 +1395,8 @@ harden_ssh() {
             result WARN "$key is still overridden elsewhere"
     done
 
-    if have systemctl && { systemctl is-active --quiet ssh || systemctl is-active --quiet sshd; }; then
-        if systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; then
+    if systemd_running && { systemctl is-active --quiet ssh || systemctl is-active --quiet sshd; }; then
+        if run_change systemctl reload ssh 2>/dev/null || run_change systemctl reload sshd 2>/dev/null; then
             say '  SSH reloaded. Test a new login before closing this session.'
         else
             result WARN 'could not reload SSH; reload it by hand'
@@ -1080,11 +1406,25 @@ harden_ssh() {
     fi
 }
 
+# Ports opened by systemd for socket-activated SSH.
+socket_ports() {
+    local unit
+    systemd_running || return 0
+    for unit in ssh.socket sshd.socket; do
+        systemctl is-active --quiet "$unit" || continue
+        systemctl show -p Listen "$unit" 2>/dev/null |
+            sed -nE 's/^(Listen=)?(.*:)?([0-9]+) \(Stream\).*/\3/p'
+    done
+}
+
 harden_firewall() {
-    local port listening=''
+    local port listening='' tool='' candidates candidate
 
     [ "$firewall_on" = 0 ] || return 0
     [ "${#ssh_ports[@]}" -gt 0 ] || ssh_ports=(22)
+    for port in $(socket_ports); do
+        [[ " ${ssh_ports[*]} " == *" $port "* ]] || ssh_ports+=("$port")
+    done
     if have ss; then
         listening=$(ss -Htln 2>/dev/null |
             awk '$4 !~ /^(127\.|\[::1\])/ { n = split($4, part, ":"); print part[n] }' |
@@ -1092,26 +1432,45 @@ harden_firewall() {
     fi
     [ -z "$listening" ] || say "  Listening TCP ports: $listening(only SSH will be allowed)"
 
-    if have ufw; then
+    # Prefer the firewall that the distribution normally uses.
+    case $family in
+        rhel | suse) candidates='firewalld ufw' ;;
+        *) candidates='ufw firewalld' ;;
+    esac
+    for candidate in $candidates; do
+        case $candidate in
+            ufw) ! have ufw || tool=ufw ;;
+            firewalld) ! have firewall-offline-cmd || ! systemd_running || tool=firewalld ;;
+        esac
+        [ -z "$tool" ] || break
+    done
+
+    if [ "$tool" = ufw ]; then
         confirm "allow SSH (${ssh_ports[*]}) and enable UFW" || return 0
         for port in "${ssh_ports[@]}"; do
-            if ! ufw allow "$port/tcp" >/dev/null; then
+            if ! run_change ufw allow "$port/tcp" >/dev/null; then
                 result FAIL "could not allow port $port; UFW was not enabled"
                 return 0
             fi
         done
-        ufw --force enable >/dev/null || result FAIL 'could not enable UFW'
-    elif have firewall-offline-cmd && have systemctl; then
+        run_change ufw --force enable >/dev/null || result FAIL 'could not enable UFW'
+        # Without its service, some distributions do not start UFW after a reboot.
+        ! systemd_running || run_change systemctl enable ufw ||
+            result FAIL 'could not enable UFW at boot'
+    elif [ "$tool" = firewalld ]; then
         confirm "allow SSH (${ssh_ports[*]}) and enable firewalld" || return 0
         for port in "${ssh_ports[@]}"; do
-            if ! firewall-offline-cmd "--add-port=$port/tcp" >/dev/null; then
+            if ! run_change firewall-offline-cmd "--add-port=$port/tcp" >/dev/null; then
                 result FAIL "could not allow port $port; firewalld was not enabled"
                 return 0
             fi
         done
-        systemctl enable --now firewalld || result FAIL 'could not enable firewalld'
+        run_change systemctl enable --now firewalld || result FAIL 'could not enable firewalld'
     else
-        say '  Install ufw or firewalld, then run harden again.'
+        case $family in
+            rhel | suse) say "  To add a firewall: $(install_hint firewalld), then run harden again." ;;
+            *) say "  To add a firewall: $(install_hint ufw), then run harden again." ;;
+        esac
     fi
 }
 
@@ -1120,11 +1479,11 @@ harden_accounts() {
 
     for user in ${empty_users[@]+"${empty_users[@]}"}; do
         confirm "lock the password of $user" || continue
-        usermod -p '!' "$user" || result FAIL "could not lock $user"
+        run_change usermod -p '!' "$user" || result FAIL "could not lock $user"
     done
 
     if [ "$shadow_loose" -eq 1 ] && confirm 'set /etc/shadow to mode 640'; then
-        chmod 640 "$ROOT/etc/shadow" || result FAIL 'could not change /etc/shadow'
+        run_change chmod 640 "$ROOT/etc/shadow" || result FAIL 'could not change /etc/shadow'
     fi
 }
 
@@ -1132,22 +1491,23 @@ harden_services() {
     local service unit
 
     if [ "$fail2ban_on" -eq 0 ]; then
-        if have fail2ban-server && have systemctl; then
+        if have fail2ban-server && systemd_running; then
             if confirm 'enable and start fail2ban'; then
-                systemctl enable --now fail2ban || result FAIL 'could not start fail2ban'
+                run_change systemctl enable --now fail2ban || result FAIL 'could not start fail2ban'
             fi
-        else
-            say '  Install fail2ban (apt install fail2ban, or dnf install fail2ban).'
+        elif ! have fail2ban-server; then
+            say "  To add fail2ban: $(install_hint fail2ban)"
+            [ "$family" != rhel ] || say '  On RHEL and its rebuilds, enable the EPEL repository first.'
         fi
     fi
 
-    have systemctl || return 0
+    systemd_running || return 0
     for service in ${running_services[@]+"${running_services[@]}"}; do
         confirm "stop and disable $service" || continue
         # A socket unit would start the service again on the next connection.
         for unit in "$service.socket" "$service.service"; do
             systemctl cat "$unit" >/dev/null 2>&1 || continue
-            systemctl disable --now "$unit" || result FAIL "could not disable $unit"
+            run_change systemctl disable --now "$unit" || result FAIL "could not disable $unit"
         done
     done
 }
@@ -1172,7 +1532,12 @@ set_sysctls() {
     mkdir -p "${SYSCTL_FILE%/*}" || die "cannot create ${SYSCTL_FILE%/*}"
     cat "$new" >"$SYSCTL_FILE" || die "cannot write $SYSCTL_FILE"
     chmod 644 "$SYSCTL_FILE"
-    sysctl -q -p "$SYSCTL_FILE" || result FAIL 'could not apply the sysctl settings'
+    log CHANGE "wrote $SYSCTL_FILE: set to 0: $*"
+    if have sysctl; then
+        run_change sysctl -q -p "$SYSCTL_FILE" || result FAIL 'could not apply the sysctl settings'
+    else
+        result WARN "sysctl is not installed; $SYSCTL_FILE takes effect at the next boot"
+    fi
 }
 
 harden_kernel() {
@@ -1208,13 +1573,16 @@ harden() {
 # --- Main --------------------------------------------------------------------
 
 main() {
+    local arguments="$*"
+
     while [ "$#" -gt 0 ]; do
         case $1 in
             audit | harden) command_name=$1 ;;
-            -r | --report | -m | --max | -p | --profile)
+            -r | --report | -m | --max | -p | --profile | --log)
                 [ -n "${2-}" ] || die "$1 requires a value"
                 case $1 in
                     -r | --report) report=$2 ;;
+                    --log) log_path=$2 ;;
                     -p | --profile)
                         [ "$2" = stig ] || die "unknown profile: $2 (available: stig)"
                         profile=$2
@@ -1227,6 +1595,9 @@ main() {
             -n | --dry-run) dry_run=1 ;;
             -y | --yes) assume_yes=1 ;;
             --force) force=1 ;;
+            --no-log) log_wanted=0 ;;
+            --no-syslog) use_syslog=0 ;;
+            --allow-unsupported) allow_unsupported=1 ;;
             -h | --help)
                 usage
                 return 0
@@ -1237,15 +1608,32 @@ main() {
     done
     [[ $max_list =~ ^[0-9]{1,6}$ ]] || die '--max requires a number'
     max_list=$((10#$max_list))
-    [ -r "$ROOT/etc/passwd" ] || die 'this does not look like a Linux system'
+    check_requirements
+
+    trap on_exit EXIT
+    trap 'log ERROR interrupted; exit 130' INT TERM HUP
+
+    if ! init_log; then
+        [ "$log_wanted" -eq 0 ] || printf 'blart: warning: cannot write the log %s\n' "$log_path" >&2
+        # Changes must leave a record unless the user has chosen otherwise.
+        if [ "$command_name" = harden ] && [ "$dry_run" -eq 0 ]; then
+            die 'harden needs a log: choose one with --log, or use --no-log'
+        fi
+    fi
+    log START "blart $VERSION user=$(id -un 2>/dev/null) sudo_user=${SUDO_USER-} arguments: $arguments"
+
+    if ! detect_platform; then
+        [ "$allow_unsupported" -eq 1 ] ||
+            die "unsupported distribution: ${os_name:-unknown}. Supported: RHEL, SUSE, Debian and Arch families (see --allow-unsupported)" 3
+        [ "$command_name" = audit ] || die 'harden is not available on an unsupported distribution' 3
+        family=unknown
+    fi
+    log START "host=$(uname -n) system=${os_name:-unknown} family=$family"
 
     if [ "$command_name" = harden ] && [ "$dry_run" -eq 0 ]; then
         is_root || die 'harden needs root (or use --dry-run)'
         [ "$assume_yes" -eq 1 ] || [ -t 0 ] || die 'harden needs a terminal, --yes or --dry-run'
     fi
-
-    trap cleanup EXIT
-    trap 'exit 130' INT TERM HUP
 
     if [ -n "$report" ]; then
         # The report describes weaknesses, so keep it private.
@@ -1254,6 +1642,9 @@ main() {
     fi
 
     say "blart security audit: $(uname -n), $(date '+%F %T')"
+    say "System: ${os_name:-unknown} ($family family)"
+    [ "$family" != unknown ] ||
+        say 'Warning: unsupported distribution; results may be incomplete or wrong.'
     is_root || say 'Not running as root: some checks will be skipped.'
 
     audit_ssh
@@ -1270,6 +1661,11 @@ main() {
 
     if [ "$command_name" = harden ]; then
         harden
+    fi
+    [ -z "$log_file" ] || say "Log: $log_file"
+    completed=1
+    if [ "$command_name" = harden ]; then
+        [ "$change_errors" -eq 0 ] || return 1
         return 0
     fi
     [ "$failures" -eq 0 ] || return 1
