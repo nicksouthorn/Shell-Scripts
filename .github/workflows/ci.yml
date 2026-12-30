@@ -59,6 +59,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: git ls-files -z '*.sh' '*.bats' | xargs -0 shfmt -d -i 4 -ci
 
+      - name: Run Fireman regression tests
+        if: ${{ !cancelled() }}
+        run: bash security/tests/fireman-test.sh
+
       - name: Run actionlint
         if: ${{ !cancelled() }}
         run: actionlint -color
