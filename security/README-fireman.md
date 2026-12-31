@@ -1,169 +1,81 @@
-# Fireman: dedicated nftables firewall
+# Fireman: firewall inspection and snapshots
 
 [Security utilities](README.md) | [Script](fireman.sh)
 
-`fireman.sh` is a Bash TUI and CLI for a **dedicated nftables firewall** on
-Debian/Ubuntu, RHEL/Fedora and derivatives, SUSE/openSUSE, and Arch-based Linux.
-It does not translate or administer UFW/firewalld configurations.
+Fireman detects firewall tools, reports their status, displays runtime rules,
+and saves and compares rule snapshots. It does **not** change firewall rules or
+services. Manage the firewall with its native tools.
 
-## Installation
+## Requirements
 
-Install the prerequisites using your distribution's package manager:
+Linux, Bash 4.2+, standard Linux utilities and the firewall tools being inspected
+are required. `diff` is needed for comparisons. Fireman supports `nft`,
+`iptables`/`iptables-save`, `ip6tables`/`ip6tables-save`, `ufw` and
+`firewall-cmd`. Install the appropriate packages using your distribution's
+package manager; Fireman does not install them.
 
-| Distribution | Packages |
-| --- | --- |
-| Debian / Ubuntu | `sudo apt install nftables util-linux diffutils` |
-| RHEL / Fedora / Rocky / AlmaLinux | `sudo dnf install nftables util-linux diffutils` |
-| SUSE / openSUSE | `sudo zypper install nftables util-linux diffutils` |
-| Arch | `sudo pacman -S nftables util-linux diffutils` |
-
-Bash 4.2+, nftables 0.9.3+, coreutils, awk and a **running systemd 219+** are
-required for changes.
-On older RHEL derivatives use `yum` instead of `dnf`. Do not enable competing
-firewall managers or loaders. Fireman refuses changes while UFW/firewalld is
-active. Choose a manager deliberately; Fireman never disables another for you.
-
-Install a trusted, root-owned copy (required for independent recovery):
+Some runtime queries require root. Fireman never invokes `sudo` itself:
 
 ```bash
-sudo install -o root -g root -m 0755 fireman.sh /usr/local/sbin/fireman
-fireman help
-sudo fireman
+bash fireman.sh detect
+sudo bash fireman.sh status
+sudo bash fireman.sh rules
+sudo bash fireman.sh snapshot
+sudo bash fireman.sh snapshot
+sudo bash fireman.sh diff
 ```
 
-Status attempts a read-only kernel query without elevation. If the kernel denies
-it, use `sudo fireman status`. Help and the built-in profile catalogue do not
-require root. Private history, staging, previews and changes require explicit
-root privileges; the script never invokes sudo or installs packages itself.
+`detect` shows installed tools, not whether they are protecting traffic.
+`status` reports UFW and firewalld as enabled or disabled when their own status
+commands provide a definite answer. An error is reported as unknown, not
+disabled. nftables, iptables and ip6tables are kernel interfaces without a
+single meaningful global enabled/disabled switch; Fireman reports them as
+available rather than guessing. Several tools can be installed or active at
+once, and their output may represent overlapping rules.
 
-## Policy and multi-role profiles
+`rules` displays each installed tool's native runtime output in a labelled,
+line-numbered table. It queries the nftables ruleset, IPv4 and IPv6
+`iptables-save` output, active UFW status and running firewalld zones. Disabled
+managers are labelled rather than queried for inactive configuration. nftables
+and iptables output can overlap when iptables uses the nftables backend.
+Firewalld's zone output and UFW's status are not complete exports of their
+configuration; inspect native tools for policies, permanent settings and
+additional details. Dynamic state can change during collection, so a report is
+not an atomic view of all tools.
 
-Fireman owns **only `table inet fireman`**:
+## Snapshots and comparison
 
-- Default-deny inbound traffic; allow loopback, established/related connections
-  and ICMP/ICMPv6 (including IPv6 neighbour discovery).
-- Explicit TCP/UDP exceptions limited to the client CIDRs you enter.
-- No outbound or forwarding chain: client profiles open **no inbound ports**.
-- All other nftables tables remain intact. They may independently block allowed
-  traffic; Fireman cannot override a drop in another table.
+Each successful `snapshot` saves the same rule report in a private directory:
+`${XDG_STATE_HOME:-$HOME/.local/state}/fireman/snapshots`. Running under `sudo`
+normally uses root's state directory, which is distinct from your user's.
+Use the **same effective user and state directory** for both snapshots and
+the comparison. Snapshot files can reveal firewall policy; restrict access.
+Existing snapshot directories must be owned by the caller and private.
 
-Enabling the default-deny table can also block services previously permitted by
-other tables. Review *all* inbound requirements before enabling it. Disabling
-Fireman removes only its table; it is **not** a global firewall shutdown.
-Neither action changes UFW/firewalld or flushes the entire ruleset.
+If any installed tool cannot be queried, Fireman reports the failure and does
+not publish a partial snapshot. A snapshot is an inspection report, **not a
+restorable backup**. Counters are suppressed where supported, and
+iptables-save generation timestamps are omitted to avoid spurious differences.
+Other dynamic output may still change between captures.
 
-```bash
-sudo fireman stage ssh-server web-server grafana prometheus
-sudo fireman preview
-sudo fireman commit
-```
+`diff` compares the two most recently created successful snapshots in that
+directory, displaying a unified diff and their IDs. It returns 0 when equal,
+1 when different and 2 for an error (including fewer than two snapshots).
+Other commands return nonzero on errors. Retain or remove snapshots manually.
 
-Staging replaces the candidate, not the live rules. Selecting multiple roles
-unions their rules; duplicate rules are deduplicated. Each inbound definition
-prompts for space-separated IPv4/IPv6 **CIDRs**, for example `192.0.2.0/24` or
-`2001:db8::/64`. Use `public` only when both IPv4 and IPv6 should be unrestricted.
-Even a single host requires `/32` or `/128`. nftables validates address semantics.
-An empty source is rejected; profiles never default to exposing a port publicly.
+## Upgrading from Fireman 1.x
 
-The catalogue includes SSH server/client, web server/client, DNS, SMB, NFSv4,
-SFTP, Grafana, Prometheus, node exporter, Alertmanager, PostgreSQL, MySQL, Redis,
-SMTP/submission/IMAPS, LDAPS, NTP, WireGuard, OpenVPN, TLS syslog, TLS MQTT, RDP
-and DHCP server/client. Ports are conventional defaults, not auto-detected services.
-TLS-labelled profiles open ports, **not enforce TLS**. Configure authentication,
-TLS and service bind addresses separately. NFS is NFSv4 on TCP 2049, not NFSv3's
-dynamic RPC ports. Redis, databases, dashboards and exporters should normally
-be restricted to trusted clients. **Select `dhcp-client` for dynamically addressed
-systems**, with the DHCP servers' source networks; DHCP replies are not always
-recognised as established traffic. DHCP uses UDP 68/546 for clients and 67/547
-for servers (IPv4/IPv6). ICMP remains deliberately allowed.
+Version 2 removes staging, profiles, apply, on/off, rollback and confirmation
+commands. **Upgrading does not remove or disable existing firewall rules,
+`fireman.service`, scheduled rollback timers, recovery files or old versions.**
+The previously installed service can continue to restore its saved rules at
+boot, and an existing timer can still roll back a pending change. Review those
+with your administrator and native systemd/nftables tools before changing them;
+do not remove recovery files while they are needed. Plan a safe migration with
+console access before disabling any service or changing firewall rules.
 
-### Custom profiles
-
-Create `/etc/fireman` as a root-owned directory with no group/other write access.
-Write `/etc/fireman/profiles.tsv` as root, mode `0640` or `0600`.
-Its format is **tab-separated data**, not executable shell:
-
-```text
-ssh-custom	tcp	2222
-internal-app	tcp	8080,8443
-```
-
-Profile names use lowercase letters, digits and hyphens (start with a letter).
-Protocols are `tcp` or `udp`; ports are comma-separated integers, 1–65535.
-Repeat a profile name on multiple lines for multiple protocols. Use distinct
-names from built-ins; same-name lines add to that built-in's definitions.
-Run `fireman profiles` to review the resulting catalogue.
-
-## Transactions, confirmation and boot persistence
-
-Every `commit`, `on`, `off` and `rollback ID`:
-
-1. Checks the candidate using `nft -c`.
-2. Saves the current owned table, including an empty snapshot if disabled.
-3. Sets up root-owned recovery and boot persistence of the previous rules.
-4. Arms a separate systemd rollback timer for **30 seconds**.
-5. Replaces only Fireman's table in one atomic nftables batch.
-
-Test a **new** SSH connection before typing `KEEP`. Existing connections are
-accepted by conntrack and are not proof that new connections will work.
-For non-default SSH ports create and select an appropriate custom profile.
-Keep console access available for the first deployment.
-
-The terminal also shows an ID so another session can confirm:
-
-```bash
-sudo fireman confirm 20261230T120000-1234
-```
-
-Without a terminal the command returns with recovery still armed. It does not
-implicitly commit. No confirmation, disconnection, termination or a failed
-apply triggers restoration. If immediate restoration fails, the timer remains
-armed; inspect the journal and log. Expired confirmations are rejected even if
-the timer has been delayed. The next mutation recovers unresolved changes.
-
-Confirmed rules are stored privately and restored at boot by `fireman.service`.
-A reboot during a pending change restores the old configuration, not the
-unconfirmed one. This protects Fireman's own rules only: simultaneous changes
-by another administrator or firewall loader are outside the transaction.
-
-`on` and `commit` both apply the staged candidate. `off` is itself a transaction
-requiring confirmation, so disabling protection is auditable and reversible.
-
-## Backups, versions, differences and logging
-
-`fireman status` reports the owned table's state and lists other tables.
-`fireman rules` lists **all** native nftables rules, including allow/drop verdicts,
-comments, counters and handles. The owned input chain labels allowances by
-profile and counts unmatched packets before the default drop policy. Rules in
-other tables are visible, not editable through Fireman.
-
-```bash
-sudo fireman backup
-sudo fireman versions
-sudo fireman diff OLD_ID NEW_ID
-sudo fireman rollback OLD_ID
-```
-
-Backups and confirmed versions live under `/var/lib/fireman/versions` and cover
-only the owned table plus the staged selections and custom profile file when
-available. Custom profile files are saved for reference, not automatically
-restored by a firewall rollback. They
-are not full-system firewall backups. Rolling back restores the saved live rules,
-not the current candidate; a subsequent `commit` still uses the staged candidate.
-`diff` compares saved nft configurations, including allowances and drop policy.
-Counters are excluded from snapshots. No automatic version deletion is performed.
-
-The private `/var/log/fireman/events.log` records UTC timestamps, process ID,
-root UID, original sudo UID, actions, command results, backups, confirmations
-and rollbacks. It rotates to `events.log.1` at 5 MiB on the next invocation.
-Logs and state are not group/other writable; symlinked state/log files are
-refused. Changes stop if private logging fails. Optional `logger` duplicates
-events to `auth.notice`; a syslog failure is reported, not concealed.
-Emergency rollback still attempts to restore the old live rules if logging
-fails, reporting that auditability was lost; otherwise an exhausted log disk
-could prevent recovery. If writing boot recovery state fails, the pending
-transaction is retained for a later retry.
-Local root can alter local logs: forward syslog externally for tamper resistance.
+The old `/var/lib/fireman/versions` files remain untouched. They are not
+included in the new snapshot history or `diff`; inspect them separately.
 
 ## Testing
 
@@ -173,6 +85,5 @@ shellcheck fireman.sh tests/fireman-test.sh
 shfmt -d -i 4 -ci fireman.sh tests/fireman-test.sh
 ```
 
-Tests use mock nft/systemd functions in temporary directories and never modify
-the host firewall. Real deployment should first be tested in a disposable VM
-with console access, including new SSH connections and timer-based recovery.
+Tests use mocked firewall commands and temporary state; they do not modify the
+host firewall.

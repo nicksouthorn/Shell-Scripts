@@ -78,9 +78,8 @@ Original edited files are copied to a per-run directory under
 full-system backup**. Changes are sequential; earlier changes can remain after a
 later failure. Re-run the audit after hardening.
 
-Blart can enable UFW/firewalld. Do not combine that with
-[Fireman's dedicated nftables management](README-fireman.md); choose the
-firewall manager deliberately.
+Blart can enable UFW/firewalld. [Fireman](README-fireman.md) can inspect
+firewall tools and save snapshots, but does not manage firewall settings.
 
 ## Logging, reports and exit status
 

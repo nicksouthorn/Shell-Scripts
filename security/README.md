@@ -5,7 +5,7 @@ Each script has its own README:
 | Script | Documentation | Purpose |
 | --- | --- | --- |
 | [blart.sh](blart.sh) | [Blart README](README-blart.md) | Linux security auditing and optional hardening |
-| [fireman.sh](fireman.sh) | [Fireman README](README-fireman.md) | Dedicated nftables firewall management, profiles and rollback |
+| [fireman.sh](fireman.sh) | [Fireman README](README-fireman.md) | Firewall inspection and rule snapshots |
 | [mackle.sh](mackle.sh) | [Mackle README](README-mackle.md) | ACLs, extended attributes and file capabilities |
 | [massh.sh](massh.sh) | [Massh README](README-massh.md) | User SSH-key lifecycle management |
 
